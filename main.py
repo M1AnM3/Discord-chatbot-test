@@ -47,7 +47,7 @@ CHAT_MODEL = "gemma4:12b"
 VISION_MODEL = "gemma4:12b"
 
 ALLOWED_CHANNELS = [
-    1576809063633657979
+    1576809063633657979, 1577016355813720145
 ]
 
 # Memory configuration
@@ -88,6 +88,10 @@ bot = commands.Bot(
     intents=intents,
     help_command=None
 )
+
+
+# Channels where I.R.I.S. responds automatically.
+AUTO_CHANNELS = set()
 
 
 # -------------------- OLLAMA SETUP --------------------
@@ -351,6 +355,19 @@ def build_conversation(memory):
     return messages
 
 
+def get_server_emojis(guild):
+    if not guild:
+        return []
+
+    return [
+        {
+            "name": emoji.name,
+            "format": str(emoji)
+        }
+        for emoji in guild.emojis
+    ]
+
+
 # -------------------- IMAGE PROCESSING --------------------
 
 def is_image_attachment(attachment):
@@ -591,10 +608,25 @@ async def automatic_reaction(msg):
     if random.random() > REACTION_CHANCE:
         return
 
+    
+    server_emojis = get_server_emojis(msg.guild)
+
+    emoji_list = "\n".join(
+        f"- {emoji['name']}: {emoji['format']}"
+        for emoji in server_emojis
+    )
+
+    if not emoji_list:
+        emoji_list = "There are no available personalized emojis."
+
+
     prompt = f"""
     You are Iris, a friendly Discord assistant.
 
-    Choose ONE emoji reaction for this message.
+    Choose ONE standard emoji reaction or a personalized emoji for this message.
+
+    Personalized emojis available in this server:
+    {emoji_list}
 
     Message:
     {msg.content[:500]}
@@ -775,10 +807,18 @@ async def on_message(msg: discord.Message):
                 user_entry
             )
 
-            # Only respond when Iris is mentioned.
+            # Iris responds if mentioned or if the channel is in automatic mode.
+            
+            channel_key = (msg.guild.id, get_channel_id(msg.channel))
 
-            if bot.user not in msg.mentions:
+            should_respond = (
+                bot.user in msg.mentions
+                or channel_key in AUTO_CHANNELS
+            )
+
+            if not should_respond:
                 return
+
 
             # ---------------- IMAGE ANALYSIS ----------------
 
@@ -864,11 +904,11 @@ async def report(ctx):
     if channel_id not in ALLOWED_CHANNELS:
 
         return await ctx.send(
-            "Este bot no está habilitado en este canal."
+            "This bot is not active in this channel."
         )
 
     await ctx.send(
-        "¡Reporte recibido!"
+        "Report acknowledged!"
     )
 
 
@@ -888,6 +928,38 @@ async def irisinfo(ctx):
         f"Memory summary: "
         f"`{'Active' if memory.summary else 'Empty'}`"
     )
+
+
+@bot.command(name="irisauto")
+@commands.has_permissions(manage_messages=True)
+async def irisauto(ctx, estado: str = None):
+
+    if estado is None:
+        activo = (ctx.guild.id, get_channel_id(ctx.channel)) in AUTO_CHANNELS
+        await ctx.send(
+            f"The automatic mode is **{'active' if activo else 'deactivated'}**."
+        )
+        return
+
+    estado = estado.lower()
+    channel_key = (ctx.guild.id, get_channel_id(ctx.channel))
+
+    if estado == "on":
+        AUTO_CHANNELS.add(channel_key)
+        await ctx.send("🟢 Automatic mode is active! Now I will respond to all messages on this channel.")
+
+    elif estado == "off":
+        AUTO_CHANNELS.discard(channel_key)
+        await ctx.send("🔴 Automatic mode is deactivated! Now you will need to mention me to respond on this channel.")
+
+    else:
+        await ctx.send("Uso: `!irisauto on` o `!irisauto off`")
+
+
+@irisauto.error
+async def irisauto_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("You can't change the automatic mode.")
 
 
 # -------------------- STARTUP --------------------
