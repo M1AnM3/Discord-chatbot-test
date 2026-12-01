@@ -49,7 +49,7 @@ CHAT_MODEL = "gemma4:12b"
 VISION_MODEL = "gemma4:12b"
 
 ALLOWED_CHANNELS = [
-    1576809063633657979, 1577016355813720145
+    # Here goes the channels ID's you want
 ]
 
 # Memory configuration
