@@ -1,6 +1,6 @@
 # Test for a discord chatbot
 
-This chatbot can react, "see" images and chat normally.
+This chatbot can "see" images and chat normally.
 
 It uses gemma4:12b for text and image recognition.
 
@@ -19,3 +19,5 @@ Commands for I.R.I.S.
   - !irisforget all 
 
 You only need to obtain the token for your discord bot, and the channels ID's where you want the bot to operate.
+
+Also now has slash commands for discord. Use /help on your server once installed.
