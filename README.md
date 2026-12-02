@@ -2,6 +2,8 @@
 
 This chatbot can "see" images and chat normally.
 
+It will have a personality like Iuno (from Wuthering Waves) but will keep naming itself as Iris or I.R.I.S.
+
 It uses gemma4:12b for text and image recognition.
 
 It can store a limited number of messages per channel and has an universal memory.
