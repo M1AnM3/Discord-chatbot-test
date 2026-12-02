@@ -18,6 +18,7 @@
 
 import os
 import io
+import re
 import json
 import asyncio
 import logging
@@ -31,7 +32,7 @@ import ollama
 
 from discord.ext import commands
 from dotenv import load_dotenv
-from PIL import Image, ImageOps, ImageSequence
+from PIL import Image, ImageOps
 
 
 # -------------------- CONFIGURATION --------------------
@@ -49,7 +50,7 @@ CHAT_MODEL = "gemma4:12b"
 VISION_MODEL = "gemma4:12b"
 
 ALLOWED_CHANNELS = [
-    # Here it goes the channels ID's
+    # Here goes your channels ID's
 ]
 
 # Memory configuration
@@ -821,7 +822,7 @@ async def send_long_message(channel, content):
             )
             break
 
-        split_at = content.rfind("\n", 0, 2000)
+        split_at = content.rfind("\n\n", 0, 2000)
         if split_at <= 0:
             split_at = content.rfind(" ", 0, 2000)
         if split_at <= 0:
@@ -835,27 +836,72 @@ async def send_long_message(channel, content):
         content = content[split_at:].lstrip()
 
 
-async def send_streaming_message(channel, stream_generator, initial_content="..."):
+def _is_phase_boundary(text: str) -> bool:
     """
-    Envía un mensaje placeholder y lo va editando mientras llegan los chunks.
-
-    - Edita solo cuando el buffer ha crecido al menos EDIT_THRESHOLD chars
-      O cuando ha pasado EDIT_INTERVAL segundos desde la última edición.
-    - Devuelve el texto completo final.
+    Devuelve True si el texto termina en un límite "limpio":
+    - Fin de frase (. ! ?) seguido de espacio o fin de string
+    - Doble salto de línea (párrafo)
+    - Cierre de bloque de código ```
+    - Inicio de un nuevo bullet (-, *, 1.) tras newline
     """
-    EDIT_THRESHOLD = 80      # chars mínimos antes de editar
-    EDIT_INTERVAL = 0.6      # segundos mínimos entre ediciones (rate limit Discord)
-    MAX_LENGTH = 2000        # límite de Discord por mensaje
+    if not text:
+        return False
 
-    # Enviar placeholder
+    stripped = text.rstrip()
+    if not stripped:
+        return False
+
+    # Fin de frase
+    if re.search(r'[.!?](\s|$)', text[-3:] if len(text) >= 3 else text):
+        return True
+
+    # Párrafo (doble newline al final)
+    if text.endswith("\n\n"):
+        return True
+
+    # Cierre de bloque de código
+    if text.endswith("```"):
+        return True
+
+    # Nuevo bullet o elemento de lista al final
+    if re.search(r'\n[-*]\s$', text[-4:] if len(text) >= 4 else text):
+        return True
+
+    return False
+
+
+async def send_streaming_message(
+    channel,
+    stream_generator,
+    initial_content="...",
+    max_chars_per_phase=400,
+    max_seconds_per_phase=1.5,
+):
+    """
+    Streaming por fases: solo edita el mensaje cuando se cierra una fase
+    (frase, párrafo, bloque de código) o cuando se superan los límites
+    de chars/tiempo.
+
+    Args:
+        channel: canal de Discord
+        stream_generator: generador async de chunks de Ollama
+        initial_content: texto inicial del placeholder
+        max_chars_per_phase: si el buffer crece más de esto sin límite limpio,
+                             se fuerza una edición (evita esperas largas)
+        max_seconds_per_phase: si pasa este tiempo sin editar, se fuerza
+                               una edición (evita que el usuario no vea nada)
+    """
+    MAX_LENGTH = 2000  # límite de Discord por mensaje
+
     msg = await channel.send(
         initial_content,
         allowed_mentions=discord.AllowedMentions.none()
     )
 
-    buffer = ""
+    buffer = ""                    # texto completo acumulado
+    last_edited_content = ""       # último texto mostrado en el placeholder
     last_edit_time = asyncio.get_event_loop().time()
-    last_edited_content = ""
+    last_phase_boundary_pos = 0    # posición del último cierre de fase
 
     async for chunk in stream_generator:
         token = getattr(chunk.message, "content", "") or ""
@@ -864,44 +910,54 @@ async def send_streaming_message(channel, stream_generator, initial_content="...
 
         buffer += token
 
-        # Calcular si toca editar
+        # Si el buffer ya excede el límite de Discord, dejamos de editar
+        # durante el stream (se gestionará al final con send_long_message)
+        if len(buffer) > MAX_LENGTH:
+            continue
+
         now = asyncio.get_event_loop().time()
         time_since_edit = now - last_edit_time
-        chars_since_edit = len(buffer) - len(last_edited_content)
+
+        # ¿Hay un nuevo límite de fase en el texto que ha llegado?
+        # Buscamos desde la última posición donde cerramos fase
+        new_text_since_boundary = buffer[last_phase_boundary_pos:]
+        phase_ready = _is_phase_boundary(new_text_since_boundary)
+
+        # Forzar edición si:
+        # - Se cerró una fase, O
+        # - El buffer creció demasiado (evita frases infinitas), O
+        # - Pasó demasiado tiempo sin editar (evita que el usuario no vea nada)
+        chars_since_last_edit = len(buffer) - len(last_edited_content)
 
         should_edit = (
-            time_since_edit >= EDIT_INTERVAL
-            and chars_since_edit >= EDIT_THRESHOLD
+            (phase_ready and chars_since_last_edit >= 20)   # fase + algo de texto
+            or chars_since_last_edit >= max_chars_per_phase
+            or time_since_edit >= max_seconds_per_phase
         )
 
-        if should_edit:
-            # Truncar si excede 2000 chars (Discord no permite más)
-            display = buffer[-MAX_LENGTH:] if len(buffer) > MAX_LENGTH else buffer
-
-            # Evitar ediciones idénticas (no-op que cuenta para rate limit)
-            if display != last_edited_content:
-                try:
-                    await msg.edit(content=display)
-                    last_edited_content = display
-                except discord.HTTPException:
-                    # Si falla una edición, no rompemos el stream
-                    logger.warning("Failed to edit streaming message")
+        if should_edit and buffer != last_edited_content:
+            try:
+                await msg.edit(content=buffer)
+                last_edited_content = buffer
                 last_edit_time = now
+                # Actualizar la posición del último cierre de fase
+                last_phase_boundary_pos = len(buffer)
+            except discord.HTTPException:
+                logger.warning("Failed to edit streaming message")
+                last_edit_time = now  # evitar reintentos en bucle
 
-    # Edición final con el texto completo
+    # ⭐ Edición final con el texto completo (o el principio si excede 2000)
     if buffer:
-        final_display = buffer[-MAX_LENGTH:] if len(buffer) > MAX_LENGTH else buffer
+        final_display = buffer[:MAX_LENGTH] if len(buffer) > MAX_LENGTH else buffer
+
         if final_display != last_edited_content:
             try:
                 await msg.edit(content=final_display)
             except discord.HTTPException:
                 logger.warning("Failed to edit final streaming message")
 
-        # Si el texto excede 2000, enviar el resto como mensajes adicionales
+        # Si excede 2000, enviar el resto como mensajes nuevos
         if len(buffer) > MAX_LENGTH:
-            # El mensaje placeholder ya tiene los primeros MAX_LENGTH chars
-            # (en realidad el último trozo, pero visualmente es lo que se ve)
-            # Enviamos el resto como mensajes nuevos
             remaining = buffer[MAX_LENGTH:]
             await send_long_message(channel, remaining)
 
@@ -2412,55 +2468,22 @@ async def slash_irisask(interaction: discord.Interaction, question: str):
             )
 
 
-async def _send_long_followup(
-    interaction: discord.Interaction,
-    content: str,
+async def _edit_streaming_message(
+    message,
+    stream_generator,
+    max_chars_per_phase=400,
+    max_seconds_per_phase=1.5,
 ):
     """
-    Send content as a follow-up to a deferred interaction,
-    splitting into multiple messages if needed (2000 char limit).
-    """
-    if not content:
-        content = "I don't have a response right now."
-
-    # Primera parte: como follow-up de la interacción (aparece como respuesta
-    # al comando slash).
-    first_chunk = content[:2000]
-
-    # Cortar en un límite limpio (newline o espacio)
-    if len(content) > 2000:
-        split_at = content.rfind("\n", 0, 2000)
-        if split_at <= 0:
-            split_at = content.rfind(" ", 0, 2000)
-        if split_at <= 0:
-            split_at = 2000
-        first_chunk = content[:split_at]
-        remaining = content[split_at:].lstrip()
-    else:
-        remaining = ""
-
-    await interaction.followup.send(
-        first_chunk,
-        allowed_mentions=discord.AllowedMentions.none()
-    )
-
-    # Partes restantes: como mensajes normales en el canal
-    if remaining:
-        await send_long_message(interaction.channel, remaining)
-
-
-async def _edit_streaming_message(message, stream_generator):
-    """
     Igual que send_streaming_message pero recibe un mensaje ya existente
-    (para usarlo con followups de interacciones).
+    (para followups de interacciones).
     """
-    EDIT_THRESHOLD = 80
-    EDIT_INTERVAL = 0.6
     MAX_LENGTH = 2000
 
     buffer = ""
-    last_edit_time = asyncio.get_event_loop().time()
     last_edited_content = "..."
+    last_edit_time = asyncio.get_event_loop().time()
+    last_phase_boundary_pos = 0
 
     async for chunk in stream_generator:
         token = getattr(chunk.message, "content", "") or ""
@@ -2468,24 +2491,36 @@ async def _edit_streaming_message(message, stream_generator):
             continue
 
         buffer += token
-        now = asyncio.get_event_loop().time()
 
-        if (
-            now - last_edit_time >= EDIT_INTERVAL
-            and len(buffer) - len(last_edited_content) >= EDIT_THRESHOLD
-        ):
-            display = buffer[-MAX_LENGTH:] if len(buffer) > MAX_LENGTH else buffer
-            if display != last_edited_content:
-                try:
-                    await message.edit(content=display)
-                    last_edited_content = display
-                except discord.HTTPException:
-                    logger.warning("Failed to edit streaming followup")
+        if len(buffer) > MAX_LENGTH:
+            continue
+
+        now = asyncio.get_event_loop().time()
+        time_since_edit = now - last_edit_time
+
+        new_text_since_boundary = buffer[last_phase_boundary_pos:]
+        phase_ready = _is_phase_boundary(new_text_since_boundary)
+
+        chars_since_last_edit = len(buffer) - len(last_edited_content)
+
+        should_edit = (
+            (phase_ready and chars_since_last_edit >= 20)
+            or chars_since_last_edit >= max_chars_per_phase
+            or time_since_edit >= max_seconds_per_phase
+        )
+
+        if should_edit and buffer != last_edited_content:
+            try:
+                await message.edit(content=buffer)
+                last_edited_content = buffer
+                last_edit_time = now
+                last_phase_boundary_pos = len(buffer)
+            except discord.HTTPException:
+                logger.warning("Failed to edit streaming followup")
                 last_edit_time = now
 
-    # Edición final
     if buffer:
-        final_display = buffer[-MAX_LENGTH:] if len(buffer) > MAX_LENGTH else buffer
+        final_display = buffer[:MAX_LENGTH] if len(buffer) > MAX_LENGTH else buffer
         if final_display != last_edited_content:
             try:
                 await message.edit(content=final_display)
