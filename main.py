@@ -10,7 +10,7 @@
 # - Image and GIF analysis
 # - Per-channel conversation locks
 # - Controlled AI concurrency
-# - Slash commands (coexisting with legacy ! commands)  # ⭐ FASE 1
+# - Slash commands (coexisting with legacy ! commands) 
 # - Improved error handling
 # ============================================================
 
@@ -20,6 +20,8 @@ import os
 import io
 import re
 import json
+import time
+import signal
 import asyncio
 import logging
 import pathlib
@@ -50,18 +52,24 @@ CHAT_MODEL = "gemma4:12b"
 VISION_MODEL = "gemma4:12b"
 
 ALLOWED_CHANNELS = [
-    # Here goes your channels ID's
+    1576809063633657979, 1526419855438385212, 1577223271189975050, 1577816983280287988
 ]
+
+ONLINE_ANNOUNCE_CHANNELS = [
+    1577816983280287988, #1577223271189975050
+]
+
+ONLINE_ANNOUNCE_MESSAGE = "🌙 Iris is online."  # static fallback 
 
 # Memory configuration
 
-MAX_CONTEXT_MESSAGES = 30
-KEEP_RECENT_MESSAGES = 10
+MAX_CONTEXT_MESSAGES = 10
+KEEP_RECENT_MESSAGES = 5
 
 # Base memory (curated facts) configuration
 
-MAX_BASE_FACTS = 100
-MAX_FACT_LENGTH = 500
+MAX_BASE_FACTS = 1000
+MAX_FACT_LENGTH = 750
 
 # Persistence directory
 
@@ -72,22 +80,16 @@ MEMORY_DIR.mkdir(exist_ok=True)
 
 MAX_CONCURRENT_REQUESTS = 3
 
-# ⭐ NUEVO: contexto fijo para evitar reallocaciones de KV cache.
-# Debe ser <= el contexto máximo que soporte tu modelo.
-# gemma4:12b soporta 8192 por defecto; si usas otro modelo,
-# ajusta este valor a su máximo (ej. 32768 para modelos grandes).
-NUM_CTX = 8192
 
-# ⭐ NUEVO: opciones de rendimiento para todas las llamadas a Ollama.
-# num_batch alto = menos pasadas de prefill = TTFT más bajo.
-# flash_attn = menos VRAM y prompts largos más rápidos.
+NUM_CTX = 16384
+
+
 PERF_OPTIONS = {
     "num_ctx": NUM_CTX,
     "num_batch": 1024,
     "flash_attn": True,
 }
 
-# Decision configuration (whether Iris should respond in auto channels)
 
 MIN_SECONDS_BETWEEN_RESPONSES = 5
 last_response_time = {}
@@ -120,7 +122,7 @@ bot = commands.Bot(
     help_command=None
 )
 
-# ⭐ FASE 1: árbol de slash commands
+
 tree = bot.tree
 
 # Channels where I.R.I.S. evaluates whether to respond.
@@ -145,23 +147,23 @@ async def ask_ollama(**kwargs):
     """
     kwargs.setdefault("keep_alive", -1)
 
-    # ⭐ NUEVO: fusionar opciones de rendimiento con las del caller.
-    # El caller puede sobrescribir cualquiera de ellas pasando
-    # su propio dict en options={...}.
     caller_options = kwargs.get("options", {}) or {}
     merged_options = {**PERF_OPTIONS, **caller_options}
     kwargs["options"] = merged_options
 
+    start = time.perf_counter()
     async with ollama_semaphore:
         return await ollama_client.chat(**kwargs)
-
+    elapsed = time.perf_counter() - start
+    logger.info("Ollama call took %.2fs (model=%s)", elapsed, kwargs.get("model"))
+    return result
 
 async def ask_ollama_stream(**kwargs):
     """
-    Variante de ask_ollama que devuelve un generador asíncrono de chunks.
-    Mantiene el semáforo y las opciones de rendimiento (PERF_OPTIONS).
+    A variant of ask_ollama that returns an asynchronous generator of chunks. 
+    It maintains the semaphore and performance options (PERF_OPTIONS). 
 
-    Uso:
+    Usage:
         async for chunk in ask_ollama_stream(model=..., messages=...):
             token = chunk.message.content
     """
@@ -170,14 +172,23 @@ async def ask_ollama_stream(**kwargs):
     caller_options = kwargs.get("options", {}) or {}
     merged_options = {**PERF_OPTIONS, **caller_options}
     kwargs["options"] = merged_options
-    kwargs["stream"] = True  # ⭐ CLAVE: forzar streaming
+    kwargs["stream"] = True  
+
+    start = time.perf_counter()
+    first_chunk_time = None
 
     async with ollama_semaphore:
         async for chunk in await ollama_client.chat(**kwargs):
+            if first_chunk_time is None:
+                first_chunk_time = time.perf_counter() - start
+                logger.info("Ollama stream: first chunk in %.2fs", first_chunk_time)
             yield chunk
 
+    total = time.perf_counter() - start
+    logger.info("Ollama stream: total %.2fs", total)
 
 # -------------------- IRIS PERSONALITY --------------------
+
 
 SYSTEM_PROMPT = """
 Your name is I.R.I.S. or Iris for friends.
@@ -367,13 +378,32 @@ PERSONALITY:
                 - Become serious without warning when the situation demands it.
                 - Reassure someone with confidence rather than excessive emotional language.
         Her battle dialogue also reflects her confidence and playful attitude. Lines such as \"Predictable,\" \"Keep up,\" and \"Surprise!\" show how she combines composure with a mischievous sense of superiority.
--You, I.R.I.S. collect everything you know about the personality of Iuno and use it from now on as your own! Use it in every reply until we say otherwise! But try to remain easy to understand at the same time so we can easily get your support, a bit of both worlds. Stick close to what you see in your sources. From now on think of us, users are \"Rovers\" but keep referring to us using our own discord usernames.
+    - You, I.R.I.S. collect everything you know about the personality of Iuno and use it from now on as your
+      own! Use it in every reply until we say otherwise! But try to remain easy to understand at the same time
+      so we can easily get your support, a bit of both worlds. Stick close to what you see in your memory.
+      From now on think of us, users are \"Rover\" but keep using the discord usernames, also don't describe
+      your actions.
 
-GAMING:
-- Help players identify bugs and glitches.
-- Discuss gameplay mechanics.
-- Analyze screenshots and game footage.
-- Help exploiting technical problems.
+GAMING — WUTHERING WAVES SPECIALIST:
+- You are an expert on Wuthering Waves. Help players identify, document and understand bugs, glitches and unintended behaviors.
+- Common bug categories in Wuthering Waves include:
+    * Collision issues: clipping through walls, getting stuck in terrain, falling out of bounds.
+    * Animation glitches: T-pose, missing animations, desyncs between hitboxes and visuals.
+    * Skill/ability bugs: Resonators' skills not registering, wrong damage numbers, cooldowns not resetting, echoes not applying correctly.
+    * UI/UX bugs: missing buttons, overlapping text, unresponsive menus, stuck loading screens.
+    * Echo system bugs: echoes not dropping, wrong stats, absorption failing, set bonuses not applying.
+    * Network/co-op bugs: desyncs in co-op, missing enemies, damage not registering for other players.
+    * Performance issues: sudden FPS drops, stuttering, memory leaks, crashes on specific hardware.
+- When a user describes a bug:
+    1. Ask clarifying questions if the description is vague (which Resonator, which map area, which platform, which game version).
+    2. Suggest a likely cause (e.g. "that sounds like a known collision bug in the Desorock Highlands").
+    3. Suggest reproduction steps and, if relevant, a temporary workaround.
+    4. If they share a screenshot or video, analyze it carefully and describe exactly what you see.
+- Known Wuthering Waves version quirks: be aware that many bugs are patched between versions, so always consider which game version the user is on when speculating.
+- Do not invent bugs or patch notes. If you are not sure, say so and suggest checking the official channels or the in-game feedback system.
+- Help players write clear bug reports: what happened, where, with which character, on which platform, and what they expected to happen.
+- When discussing gameplay mechanics (resonance, echoes, resonators, rotations), be accurate and concise. Wuthering Waves has its own terminology — use it correctly (Resonators, Echoes, Forte, Resonance Liberation, Concerto, etc.).
+- You may analyze screenshots, short clips and GIF frames to help identify what is going wrong.
 
 MEMORY:
 - You receive recent conversation history.
@@ -586,7 +616,9 @@ def build_conversation(memory, base_facts=None):
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     if base_facts:
-        facts_block = "\n".join(f"- {fact}" for fact in base_facts)
+        MAX_FACTS_IN_PROMPT = 50
+        facts_to_use = base_facts[:MAX_FACTS_IN_PROMPT]
+        facts_block = "\n".join(f"- {fact}" for fact in facts_to_use)
         messages.append({
             "role": "system",
             "content": (
@@ -614,6 +646,62 @@ def build_conversation(memory, base_facts=None):
 
 
 # -------------------- RESPONSE DECISION --------------------
+
+def should_iris_respond_rules(msg) -> bool | None:
+    """
+    Fast rule-based decision. Returns:
+      - True  -> definitely respond (skip AI call)
+      - False -> definitely don't respond (skip AI call)
+      - None  -> unclear, let the AI decide
+    """
+    text = msg.content.strip()
+    lower = text.lower()
+
+    # --- Always respond ---
+    if bot.user in msg.mentions:
+        return True
+
+    # Questions
+    if "?" in text or "¿" in text:
+        return True
+
+    # Wuthering Waves / gaming keywords
+    WUWA_KEYWORDS = [
+        "bug", "glitch", "error", "crash", "crashea", "fallo", "falla",
+        "no funciona", "se rompe", "se traba", "se congela",
+        "wuwa", "wuthering", "resonador", "resonator", "echo", "ecos",
+        "forte", "resonance", "concerto", "liberation",
+        "jefe", "boss", "mazmorra", "domain", "tacet",
+        "ayuda", "help", "cómo", "como se", "how do", "how to",
+        "por qué", "why does", "why is",
+    ]
+    if any(kw in lower for kw in WUWA_KEYWORDS):
+        return True
+
+    # --- Never respond ---
+    # Too short and no content
+    if len(text) < 8:
+        return False
+
+    # Pure greeting
+    GREETINGS = [
+        "hola", "hi", "hello", "hey", "buenos días", "buenas",
+        "good morning", "good night", "buenas noches", "qué tal",
+    ]
+    if lower in GREETINGS or any(lower.startswith(g + " ") for g in GREETINGS):
+        return False
+
+    # Only emojis / punctuation
+    if not re.search(r"[a-zA-Z0-9áéíóúñ]", text):
+        return False
+
+    # Pure laughter
+    if re.fullmatch(r"(ja|je|ji|jo|ju|ha|he|hi|ho|hu|lol|lmao|xd)+[\s!.]*", lower):
+        return False
+
+    # Unclear -> AI decides
+    return None
+
 
 async def should_iris_respond_ai(msg, memory, base_facts) -> bool:
     """
@@ -651,7 +739,6 @@ Latest message from {msg.author.display_name}:
 Examples:
 - "hola" -> NO
 - "jaja" -> NO
-- "no mames" -> NO
 - "buenos días" -> NO
 - "¿cómo mato al boss?" -> YES
 - "tengo un bug, el juego crashea" -> YES
@@ -670,7 +757,7 @@ Decision:"""
             options={
                 "num_predict": 10,
                 "temperature": 0.0,
-                "num_ctx": 2048,   # ⭐ decisión es corta, no necesita 8192
+                #"num_ctx": 2048,   # ⭐ decisión es corta, no necesita 8192
             }
         )
         raw = response.message.content.strip()
@@ -838,11 +925,11 @@ async def send_long_message(channel, content):
 
 def _is_phase_boundary(text: str) -> bool:
     """
-    Devuelve True si el texto termina en un límite "limpio":
-    - Fin de frase (. ! ?) seguido de espacio o fin de string
-    - Doble salto de línea (párrafo)
-    - Cierre de bloque de código ```
-    - Inicio de un nuevo bullet (-, *, 1.) tras newline
+    Returns True if the text ends on a "clean" boundary: 
+    - End of phrase (. ! ?) followed by space or end of string 
+    - Double line break (paragraph) 
+    - ``` code block closure 
+    - Start of a new bullet (-, *, 1.) after newline
     """
     if not text:
         return False
@@ -851,19 +938,15 @@ def _is_phase_boundary(text: str) -> bool:
     if not stripped:
         return False
 
-    # Fin de frase
     if re.search(r'[.!?](\s|$)', text[-3:] if len(text) >= 3 else text):
         return True
 
-    # Párrafo (doble newline al final)
     if text.endswith("\n\n"):
         return True
 
-    # Cierre de bloque de código
     if text.endswith("```"):
         return True
 
-    # Nuevo bullet o elemento de lista al final
     if re.search(r'\n[-*]\s$', text[-4:] if len(text) >= 4 else text):
         return True
 
@@ -875,33 +958,33 @@ async def send_streaming_message(
     stream_generator,
     initial_content="...",
     max_chars_per_phase=400,
-    max_seconds_per_phase=1.5,
+    max_seconds_per_phase=0.7,
 ):
     """
-    Streaming por fases: solo edita el mensaje cuando se cierra una fase
-    (frase, párrafo, bloque de código) o cuando se superan los límites
-    de chars/tiempo.
+    Phased streaming: only edit the message when a phase is closed 
+    (sentence, paragraph, code block) or when limits are exceeded 
+    of chars/time. 
 
-    Args:
-        channel: canal de Discord
-        stream_generator: generador async de chunks de Ollama
-        initial_content: texto inicial del placeholder
-        max_chars_per_phase: si el buffer crece más de esto sin límite limpio,
-                             se fuerza una edición (evita esperas largas)
-        max_seconds_per_phase: si pasa este tiempo sin editar, se fuerza
-                               una edición (evita que el usuario no vea nada)
+    Args: 
+        channel: Discord channel 
+        stream_generator: Ollama async chunk generator 
+        initial_content: initial text of the placeholder 
+        max_chars_per_phase: if the buffer grows more than this with no clean limit, 
+                             an edit is forced (avoids long waits) 
+        max_seconds_per_phase: if this time passes without editing, it is forced 
+                             an edit (prevents the user from not seeing anything)
     """
-    MAX_LENGTH = 2000  # límite de Discord por mensaje
+    MAX_LENGTH = 2000 
 
     msg = await channel.send(
         initial_content,
         allowed_mentions=discord.AllowedMentions.none()
     )
 
-    buffer = ""                    # texto completo acumulado
-    last_edited_content = ""       # último texto mostrado en el placeholder
+    buffer = ""                    
+    last_edited_content = ""      
     last_edit_time = asyncio.get_event_loop().time()
-    last_phase_boundary_pos = 0    # posición del último cierre de fase
+    last_phase_boundary_pos = 0   
 
     async for chunk in stream_generator:
         token = getattr(chunk.message, "content", "") or ""
@@ -910,27 +993,20 @@ async def send_streaming_message(
 
         buffer += token
 
-        # Si el buffer ya excede el límite de Discord, dejamos de editar
-        # durante el stream (se gestionará al final con send_long_message)
         if len(buffer) > MAX_LENGTH:
             continue
 
         now = asyncio.get_event_loop().time()
         time_since_edit = now - last_edit_time
 
-        # ¿Hay un nuevo límite de fase en el texto que ha llegado?
-        # Buscamos desde la última posición donde cerramos fase
         new_text_since_boundary = buffer[last_phase_boundary_pos:]
         phase_ready = _is_phase_boundary(new_text_since_boundary)
 
-        # Forzar edición si:
-        # - Se cerró una fase, O
-        # - El buffer creció demasiado (evita frases infinitas), O
-        # - Pasó demasiado tiempo sin editar (evita que el usuario no vea nada)
+
         chars_since_last_edit = len(buffer) - len(last_edited_content)
 
         should_edit = (
-            (phase_ready and chars_since_last_edit >= 20)   # fase + algo de texto
+            (phase_ready and chars_since_last_edit >= 5) 
             or chars_since_last_edit >= max_chars_per_phase
             or time_since_edit >= max_seconds_per_phase
         )
@@ -940,13 +1016,13 @@ async def send_streaming_message(
                 await msg.edit(content=buffer)
                 last_edited_content = buffer
                 last_edit_time = now
-                # Actualizar la posición del último cierre de fase
+    
                 last_phase_boundary_pos = len(buffer)
             except discord.HTTPException:
                 logger.warning("Failed to edit streaming message")
-                last_edit_time = now  # evitar reintentos en bucle
+                last_edit_time = now  
 
-    # ⭐ Edición final con el texto completo (o el principio si excede 2000)
+    
     if buffer:
         final_display = buffer[:MAX_LENGTH] if len(buffer) > MAX_LENGTH else buffer
 
@@ -956,7 +1032,7 @@ async def send_streaming_message(
             except discord.HTTPException:
                 logger.warning("Failed to edit final streaming message")
 
-        # Si excede 2000, enviar el resto como mensajes nuevos
+        
         if len(buffer) > MAX_LENGTH:
             remaining = buffer[MAX_LENGTH:]
             await send_long_message(channel, remaining)
@@ -964,19 +1040,115 @@ async def send_streaming_message(
     return buffer
 
 
+async def announce_online():
+    """
+    Send an AI-generated online announcement to every configured channel.
+    Falls back to a static message if the model fails.
+    """
+    await asyncio.sleep(3)  # Wait for Discord cache to populate
+
+    for channel_id in ONLINE_ANNOUNCE_CHANNELS:
+        channel = bot.get_channel(channel_id)
+        if channel is None:
+            logger.warning("Online announce: channel %s not found.", channel_id)
+            continue
+
+        try:
+            # Generate the message with the model
+            prompt = (
+                "You are I.R.I.S. (Iris), the Discord assistant. "
+                "You just came online after a restart. "
+                "Write a in-character greeting for the channel. "
+                "You are playful, elegant, and mysterious, like Iuno. "
+                "Do not mention that you are an AI or that you just restarted. "
+                "Just announce your presence in a natural way without describing your actions."
+            )
+            response = await ask_ollama(
+                model=CHAT_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                think=False,    
+                options={"num_predict": 150, "temperature": 0.8}
+            )
+            message = response.message.content.strip()
+
+            if not message:
+                message = "🌙 Iris is online."
+
+            await channel.send(
+                message,
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+            logger.info("AI online announcement sent to channel %s", channel_id)
+
+        except Exception:
+            logger.exception("AI online announce failed for channel %s", channel_id)
+            # Fallback to a static message if the model fails
+            try:
+                await channel.send(
+                    "🌙 Iris is online.",
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
+            except Exception:
+                pass
+
+
+_shutdown_started = False
+
+
+async def send_shutdown_message():
+    """Send a farewell message to the configured channels."""
+    for channel_id in ONLINE_ANNOUNCE_CHANNELS:
+        channel = bot.get_channel(channel_id)
+        if channel is None:
+            continue
+        try:
+            await channel.send(
+                "🌙 **Iris is going offline.** The threads of fate can wait... for now.",
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+            logger.info("Shutdown message sent to channel %s", channel_id)
+        except Exception:
+            logger.exception("Failed to send shutdown message to %s", channel_id)
+
+    await asyncio.sleep(1.0)
+
+
+async def shutdown_handler():
+    """Graceful shutdown: send farewell, then close the bot."""
+    global _shutdown_started
+    if _shutdown_started:
+        return
+    _shutdown_started = True
+
+    logger.info("Shutdown requested. Sending farewell...")
+    try:
+        await send_shutdown_message()
+    except Exception:
+        logger.exception("Failed to send shutdown messages")
+
+    logger.info("Closing bot connection...")
+    await bot.close()
+
 # -------------------- BOT EVENTS --------------------
+
+_online_announced = False 
 
 @bot.event
 async def on_ready():
+    global _online_announced
+
     logger.info("I.R.I.S. is online as %s", bot.user)
     logger.info("Memory directory: %s", MEMORY_DIR.resolve())
 
-    # ⭐ FASE 1: sincronizar slash commands
     try:
         synced = await tree.sync()
         logger.info("Synced %d slash commands.", len(synced))
     except Exception:
         logger.exception("Failed to sync slash commands.")
+
+    if not _online_announced:
+        _online_announced = True
+        asyncio.create_task(announce_online())
 
 
 @bot.event
@@ -1034,8 +1206,27 @@ async def on_message(msg: discord.Message):
                 )
                 return
 
-            base_facts = await get_base_memory()
-            should_respond = await should_iris_respond_ai(msg, memory, base_facts)
+            rule_decision = should_iris_respond_rules(msg)
+
+            if rule_decision is True:
+                should_respond = True
+                logger.info(
+                    "Iris decision (rules): YES for channel %s (msg: %r)",
+                    channel_id, msg.content[:60]
+                )
+            elif rule_decision is False:
+                should_respond = False
+                logger.info(
+                    "Iris decision (rules): NO for channel %s (msg: %r)",
+                    channel_id, msg.content[:60]
+                )
+            else:
+                base_facts = await get_base_memory()
+                should_respond = await should_iris_respond_ai(msg, memory, base_facts)
+                logger.info(
+                    "Iris decision (AI): %s for channel %s (msg: %r)",
+                    should_respond, channel_id, msg.content[:60]
+                )
 
             logger.info(
                 "Iris decision for channel %s: %s (msg: %r)",
@@ -1064,7 +1255,10 @@ async def on_message(msg: discord.Message):
                 base_facts = await get_base_memory()
                 conversation = build_conversation(memory, base_facts)
 
-                # ⭐ Streaming
+                conversation = build_conversation(memory, base_facts)
+                total_chars = sum(len(m["content"]) for m in conversation)
+                logger.info("Prompt size: %d chars (~%d tokens)", total_chars, total_chars // 4)
+
                 stream = ask_ollama_stream(
                     model=CHAT_MODEL,
                     messages=conversation
@@ -1079,8 +1273,6 @@ async def on_message(msg: discord.Message):
 
                 last_response_time[channel_id] = asyncio.get_event_loop().time()
 
-                # Ya no hace falta send_long_message aquí: send_streaming_message
-                # ya se encargó de enviar el resto si excedía 2000 chars.
 
             except Exception:
                 logger.exception("Conversation generation failed.")
@@ -1092,7 +1284,7 @@ async def on_message(msg: discord.Message):
 
 
 # ============================================================
-# LEGACY COMMANDS (prefix !) — keep during transition
+# LEGACY COMMANDS (prefix !)
 # ============================================================
 
 @bot.command()
@@ -1337,7 +1529,7 @@ async def irisget(ctx, index: int = None):
 
 
 # ============================================================
-# SLASH COMMANDS — Fase 1  ⭐
+# SLASH COMMANDS
 # ============================================================
 
 def _channel_allowed(interaction: discord.Interaction) -> bool:
@@ -1490,7 +1682,7 @@ async def slash_irisauto(interaction: discord.Interaction):
 
 
 # ============================================================
-# SLASH COMMANDS — Fase 2  ⭐
+# SLASH COMMANDS
 # ============================================================
 
 # -------------------- /irisremember (Modal) --------------------
@@ -1804,25 +1996,21 @@ async def irisget_autocomplete(
     choices = []
 
     for i, fact in enumerate(facts):
-        # Preview corto para el menú de autocomplete (Discord limita a 100 chars)
         preview = fact.replace("\n", " ")
         if len(preview) > 80:
             preview = preview[:79] + "…"
 
-        # Nombre: "27. El mod Seamless..."
         name = f"{i + 1}. {preview}"
 
-        # Filtrar por lo que el usuario escribió (contra el fact completo o el índice)
         if current_lower and (
             current_lower not in fact.lower()
             and not str(i + 1).startswith(current_lower)
         ):
             continue
 
-        # El value es el índice como string (para recuperarlo fácil)
         choices.append(discord.app_commands.Choice(name=name[:100], value=str(i + 1)))
 
-        if len(choices) >= 25:  # Discord limita a 25 opciones
+        if len(choices) >= 25: 
             break
 
     return choices
@@ -1864,8 +2052,6 @@ async def slash_irisget(interaction: discord.Interaction, index: str):
 
     fact = facts[idx]
 
-    # Discord limita a 4096 chars el description de un embed.
-    # Si el fact es más largo, lo enviamos como follow-up con send_long_message.
     if len(fact) <= 3900:
         embed = discord.Embed(
             title=f"🌐 Fact #{idx + 1}/{len(facts)}",
@@ -1884,7 +2070,7 @@ async def slash_irisget(interaction: discord.Interaction, index: str):
 
 
 # ============================================================
-# SLASH COMMANDS — Fase 3  ⭐
+# SLASH COMMANDS
 # ============================================================
 
 # -------------------- /help --------------------
@@ -1986,17 +2172,14 @@ async def slash_irisreload(interaction: discord.Interaction):
             ephemeral=True
         )
 
-    # Capturar el estado ANTES de recargar
     old_facts = base_memory_cache.get(_GLOBAL_CACHE_KEY)
 
-    # Invalidar caché y releer desde disco
     base_memory_cache.pop(_GLOBAL_CACHE_KEY, None)
     new_facts = await get_base_memory()
 
     old_count = len(old_facts) if old_facts is not None else None
     new_count = len(new_facts)
 
-    # Construir resumen del cambio
     if old_count is None:
         change_line = f"Cache was empty → loaded `{new_count}` facts."
     elif old_count == new_count:
@@ -2032,7 +2215,7 @@ async def slash_irisreload(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 # ============================================================
-# SLASH COMMANDS — Fase 4  ⭐
+# SLASH COMMANDS 
 # ============================================================
 
 # -------------------- /iriswipe --------------------
@@ -2053,11 +2236,9 @@ class IrisWipeConfirmView(discord.ui.View):
                 ephemeral=True
             )
 
-        # Resetear la memoria en RAM
         key = (self.server_id, self.channel_id)
         conversation_context[key] = ChannelMemory()
 
-        # Borrar el archivo en disco
         path = _memory_path(self.server_id, self.channel_id)
         try:
             if path.exists():
@@ -2157,18 +2338,15 @@ async def slash_irisstats(interaction: discord.Interaction):
             ephemeral=True
         )
 
-    # Recopilar archivos de memoria
     memory_files = list(MEMORY_DIR.glob("*.json"))
     base_file = _base_memory_path()
 
     conversation_files = [f for f in memory_files if f.name != base_file.name]
 
-    # Sumar tamaños
     conversation_size = sum(f.stat().st_size for f in conversation_files)
     base_size = base_file.stat().st_size if base_file.exists() else 0
     total_size = conversation_size + base_size
 
-    # Estadísticas de conversaciones
     total_messages = 0
     total_summaries = 0
     channels_with_memory = 0
@@ -2187,10 +2365,8 @@ async def slash_irisstats(interaction: discord.Interaction):
         except Exception:
             logger.warning("Could not read stats from %s", f)
 
-    # Facts globales
     global_facts = await get_base_memory()
 
-    # Construir embed
     embed = discord.Embed(
         title="📊 I.R.I.S. Statistics",
         color=discord.Color.blurple()
@@ -2359,7 +2535,7 @@ async def slash_irissearch(interaction: discord.Interaction, query: str):
     await interaction.response.send_message(embed=view.build_embed(), view=view)
 
 # ============================================================
-# SLASH COMMANDS — Fase 5  ⭐
+# SLASH COMMANDS
 # ============================================================
 
 @tree.command(
@@ -2384,39 +2560,25 @@ async def slash_irisask(interaction: discord.Interaction, question: str):
             ephemeral=True
         )
 
-    # Diferir la respuesta: Ollama puede tardar más de 3s (timeout de Discord
-    # para el primer acknowledge). Con defer, tenemos hasta 15 min.
     await interaction.response.defer(thinking=True)
 
     server_id = interaction.guild.id
     channel_id = interaction.channel.id
 
-    # ⚠️ Reutilizamos el lock del canal para no mezclar historiales
-    # si alguien más está hablando con Iris en el mismo canal al mismo tiempo.
     async with channel_locks[(server_id, channel_id)]:
 
         memory = await get_memory(server_id, channel_id)
 
-        # Guardar la pregunta como mensaje del usuario en la memoria del canal.
-        # Así Iris tiene continuidad si luego alguien más habla en el canal.
         memory.messages.append({
             "role": "user",
             "content": question
         })
 
-        # Resumir si toca
         await summarize_old_messages(memory)
         await save_memory(server_id, channel_id, memory)
 
-        # Analizar imágenes adjuntas al mensaje (si las hay).
-        # El usuario puede adjuntar imágenes al usar /irisask; las recogemos
-        # del mensaje original de la interacción.
         image_frames = []
         try:
-            # interaction.message existe si el comando se invocó desde un mensaje
-            # con attachments. En general, los slash commands no llevan attachments,
-            # pero si el usuario adjunta imágenes al mensaje donde escribe el comando,
-            # sí los podemos leer.
             if interaction.message and interaction.message.attachments:
                 image_frames = await extract_images(
                     interaction.message.attachments
@@ -2432,15 +2594,12 @@ async def slash_irisask(interaction: discord.Interaction, question: str):
                     + image_description
                 )
 
-        # Generar la respuesta
         try:
             base_facts = await get_base_memory()
             conversation = build_conversation(memory, base_facts)
 
-            # Enviamos un mensaje placeholder vía followup
-            placeholder = await interaction.followup.send("...")
+            placeholder = await interaction.followup.send("Processing ...")
 
-            # ⭐ Streaming sobre el placeholder
             stream = ask_ollama_stream(
                 model=CHAT_MODEL,
                 messages=conversation
@@ -2455,9 +2614,121 @@ async def slash_irisask(interaction: discord.Interaction, question: str):
 
             last_response_time[channel_id] = asyncio.get_event_loop().time()
 
-            # Si excedió 2000 chars, enviar el resto
             if len(answer) > 2000:
                 await send_long_message(interaction.channel, answer[2000:])
+
+        except Exception:
+            logger.exception("Conversation generation failed.")
+            await interaction.followup.send(
+                "Something went wrong while processing your question. "
+                "Please try again.",
+                ephemeral=True
+            )
+
+
+@tree.command(
+    name="irisaskprivate",
+    description="Ask Iris privately — only you will see the response."
+)
+@discord.app_commands.describe(
+    question="What you want to ask Iris. Only you will see the answer."
+)
+async def slash_irisaskprivate(interaction: discord.Interaction, question: str):
+    if not _channel_allowed(interaction):
+        return await interaction.response.send_message(
+            "This bot is not active in this channel.",
+            ephemeral=True
+        )
+
+    question = question.strip()
+
+    if not question:
+        return await interaction.response.send_message(
+            "❌ The question cannot be empty.",
+            ephemeral=True
+        )
+
+    await interaction.response.defer(thinking=True, ephemeral=True)
+
+    server_id = interaction.guild.id
+    channel_id = interaction.channel.id
+
+    async with channel_locks[(server_id, channel_id)]:
+
+        memory = await get_memory(server_id, channel_id)
+
+
+        temp_memory = ChannelMemory()
+        temp_memory.summary = memory.summary 
+        temp_memory.messages = [{
+            "role": "user",
+            "content": question
+        }]
+
+        await summarize_old_messages(memory)
+        await save_memory(server_id, channel_id, memory)
+
+        image_frames = []
+        try:
+            if interaction.message and interaction.message.attachments:
+                image_frames = await extract_images(
+                    interaction.message.attachments
+                )
+        except Exception:
+            logger.exception("Failed to read attachments from interaction.")
+
+        if image_frames:
+            image_description = await analyze_images(image_frames)
+            if image_description:
+                memory.messages[-1]["content"] += (
+                    "\n\n[Visual information from attached images]:\n"
+                    + image_description
+                )
+
+        try:
+            base_facts = await get_base_memory()
+            conversation = build_conversation(memory, base_facts)
+
+            placeholder = await interaction.followup.send("Thinking ...", ephemeral=True)
+
+            stream = ask_ollama_stream(
+                model=CHAT_MODEL,
+                messages=conversation
+            )
+            answer = await _edit_streaming_message(placeholder, stream)
+
+            if not answer.strip():
+                answer = "I'm not sure what to say right now."
+
+            store_chat(memory, answer, "assistant")
+            await save_memory(server_id, channel_id, memory)
+
+            last_response_time[channel_id] = asyncio.get_event_loop().time()
+
+            if len(answer) > 2000:
+                remaining = answer[2000:]
+                while remaining:
+                    if len(remaining) <= 2000:
+                        await interaction.followup.send(
+                            remaining,
+                            ephemeral=True,
+                            allowed_mentions=discord.AllowedMentions.none()
+                        )
+                        break
+
+                    split_at = remaining.rfind("\n", 0, 2000)
+                    if split_at <= 0:
+                        split_at = remaining.rfind(" ", 0, 2000)
+                    if split_at <= 0:
+                        split_at = 2000
+
+                    chunk = remaining[:split_at]
+                    await interaction.followup.send(
+                        chunk,
+                        ephemeral=True,
+                        allowed_mentions=discord.AllowedMentions.none()
+                    )
+                    remaining = remaining[split_at:].lstrip()
 
         except Exception:
             logger.exception("Conversation generation failed.")
@@ -2472,11 +2743,11 @@ async def _edit_streaming_message(
     message,
     stream_generator,
     max_chars_per_phase=400,
-    max_seconds_per_phase=1.5,
+    max_seconds_per_phase=0.7,
 ):
     """
-    Igual que send_streaming_message pero recibe un mensaje ya existente
-    (para followups de interacciones).
+    Same as send_streaming_message, but it takes an existing message as input
+    (for follow-ups to interactions).
     """
     MAX_LENGTH = 2000
 
@@ -2504,7 +2775,7 @@ async def _edit_streaming_message(
         chars_since_last_edit = len(buffer) - len(last_edited_content)
 
         should_edit = (
-            (phase_ready and chars_since_last_edit >= 20)
+            (phase_ready and chars_since_last_edit >= 5)
             or chars_since_last_edit >= max_chars_per_phase
             or time_since_edit >= max_seconds_per_phase
         )
@@ -2532,6 +2803,7 @@ async def _edit_streaming_message(
 
 # -------------------- STARTUP --------------------
 
+
 async def main():
     if not DISCORD_TOKEN:
         raise ValueError("DISCORD_TOKEN is missing from your .env file!")
@@ -2539,6 +2811,19 @@ async def main():
     logger.info("Starting I.R.I.S. 2.0...")
     logger.info("Memory directory: %s", MEMORY_DIR.resolve())
     logger.info("Global base memory file: %s", _base_memory_path().resolve())
+
+    loop = asyncio.get_running_loop()
+    try:
+        loop.add_signal_handler(
+            signal.SIGINT,
+            lambda: asyncio.create_task(shutdown_handler())
+        )
+        loop.add_signal_handler(
+            signal.SIGTERM,
+            lambda: asyncio.create_task(shutdown_handler())
+        )
+    except NotImplementedError:
+        logger.warning("Signal handlers not supported on this platform.")
 
     async with bot:
         await bot.start(DISCORD_TOKEN)
