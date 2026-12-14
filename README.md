@@ -6,7 +6,7 @@ It will have a personality like Iuno (from Wuthering Waves) but will keep naming
 
 It uses gemma4:12b for text and image recognition.
 
-It can store a limited number of messages per channel and has an universal memory.
+It can store a limited number of important (durable) facts per channel and has an universal memory.
 
 You only need to obtain the token for your discord bot, and the channels ID's where you want the bot to operate.
 
